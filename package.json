@@ -1,0 +1,23 @@
+{
+  "name": "tingshu-guai",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "听书怪 · EPUB 智能切片 + Google TTS 听书网页",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "start": "node server/index.mjs",
+    "proxy": "node server/proxy.mjs",
+    "sample": "node scripts/make-sample.mjs"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "vite": "^6.0.7"
+  }
+}

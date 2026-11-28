@@ -1,0 +1,16 @@
+services:
+  tingshu-guai:
+    build: .
+    image: tingshu-guai:latest
+    container_name: tingshu-guai
+    ports:
+      - "8201:3000"
+    environment:
+      PORT: 3000
+      HOST: 0.0.0.0
+      # 服务器本身能直连 Google 时不用改下面这些。
+      # 国内服务器出不了网：填自己的 HTTP/HTTPS 代理，TTS 请求会从服务端经它转发。
+      # HTTPS_PROXY: http://user:pass@proxy.example.com:7890
+      # RATE_LIMIT: 120
+      # ALLOW_ORIGIN: "*"
+    restart: unless-stopped
