@@ -6,7 +6,8 @@
  */
 import { reactive, computed, watch } from 'vue'
 import { store, persistProgress, flushLibraryMeta } from '../store'
-import { synthesize, prefetch, cacheKey, countCached, bindSettings, warm } from '../lib/tts'
+import { synthesize, prefetch, cacheKey, countCached, bindSettings, warm, cancelPending, invalidateAudio } from '../lib/tts'
+import { flushIndex } from '../lib/audiocache'
 
 export const player = reactive({
   chapters: [],
@@ -23,13 +24,21 @@ export const player = reactive({
 })
 
 const els = [null, null]
+/** 每一路元素当前持有的地址，用来精确回收（只回收 blob: 前缀） */
+const slotUrls = ['', '']
+/** 该路音频是否已经烘焙了语速（Cloud 引擎），是则 playbackRate 固定 1.0 */
+const slotBaked = [false, false]
 let activeIdx = 0
 let token = 0
-let currentUrl = ''
+/** 已经预挂好的下一段：{ idx, slot } */
+let armed = { idx: -1, slot: -1 }
 let lastLibWrite = 0
 let cacheTimer = null
 let saveTimer = null
 let inited = false
+let mediaBound = false
+
+const PLAY_TIMEOUT = 9000
 
 function el(i) {
   if (!els[i]) {
@@ -75,8 +84,9 @@ export function initPlayer() {
     () => store.settings.rate,
     (v) => {
       player.rate = v
-      els.forEach((a) => {
-        if (a) a.playbackRate = v
+      els.forEach((a, i) => {
+        // Cloud 引擎把语速烘焙进音频了，这类片段必须保持 1.0
+        if (a && !slotBaked[i]) a.playbackRate = v
       })
     }
   )
@@ -93,11 +103,15 @@ export function initPlayer() {
       chapterIndex: ci,
       percent: player.playlist.length ? (player.cursor / player.playlist.length) * 100 : 0,
     })
+    // 缓存索引是防抖落盘的，页面要走时补一刀，避免首屏重建
+    flushIndex()
   }
   window.addEventListener('beforeunload', flush)
+  window.addEventListener('pagehide', flush)
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flush()
   })
+  updateMediaSession()
 }
 
 export function loadBook(book, { autoplay = false } = {}) {
@@ -124,10 +138,18 @@ export function unloadBook() {
   player.cacheInfo = { cached: 0, total: 0 }
 }
 
+function releaseSlot(i) {
+  const url = slotUrls[i]
+  slotUrls[i] = ''
+  if (url && url.startsWith('blob:')) URL.revokeObjectURL(url)
+}
+
 function stopAudio() {
   for (const a of els) {
     if (!a) continue
     try {
+      a.onended = null
+      a.onerror = null
       a.pause()
       a.removeAttribute('src')
       a.load()
@@ -135,12 +157,125 @@ function stopAudio() {
       /* ignore */
     }
   }
+  releaseSlot(0)
+  releaseSlot(1)
+  slotBaked[0] = false
+  slotBaked[1] = false
+  armed = { idx: -1, slot: -1 }
 }
 
-function releaseUrl() {
-  if (currentUrl && currentUrl.startsWith('blob:')) {
-    const old = currentUrl
-    setTimeout(() => URL.revokeObjectURL(old), 5000)
+/** 把某一路元素指向新音频。只释放这一路自己持有的 blob 地址，互不牵连 */
+function assignSrc(slot, url, baked = false) {
+  const a = el(slot)
+  a.onended = null
+  a.onerror = null
+  try {
+    a.pause()
+  } catch {
+    /* ignore */
+  }
+  releaseSlot(slot)
+  a.src = url
+  slotUrls[slot] = url
+  slotBaked[slot] = !!baked
+  a.playbackRate = baked ? 1 : player.rate
+  return a
+}
+
+/**
+ * audio.play() 在手机上可能既不 resolve 也不 reject（资源静默失败、audio session
+ * 被别的 App 抢占、缓冲迟迟不到）。没有这道超时，播放器会静默停在原地。
+ */
+function playGuarded(audio, ms = PLAY_TIMEOUT) {
+  let timer = null
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('播放超时')
+      err.code = 'PLAY_TIMEOUT'
+      reject(err)
+    }, ms)
+  })
+  const playing = audio.play()
+  // 超时先返回时，play() 迟到的 rejection 不该变成 unhandled
+  playing.catch(() => {})
+  return Promise.race([playing, guard]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * 把下一段预挂到空闲的那一路元素上。
+ * 命中缓存时 synthesize 只是一次索引查询，配合 load() 让浏览器提前开始缓冲，
+ * 段尾衔接就完全不需要等待——这是手机上「播几句就卡」的正面解法。
+ */
+async function armNext(idx) {
+  const nidx = idx + 1
+  if (nidx >= player.playlist.length) return
+  if (armed.idx === nidx) return
+  const item = player.playlist[nidx]
+  if (!item) return
+  const myToken = token
+  try {
+    const res = await synthesize(item.text, { priority: 1 })
+    if (!res.url) return
+    if (myToken !== token) {
+      if (res.url.startsWith('blob:')) URL.revokeObjectURL(res.url)
+      return
+    }
+    const slot = 1 - activeIdx
+    const a = assignSrc(slot, res.url, res.baked)
+    try {
+      a.load()
+    } catch {
+      /* ignore */
+    }
+    armed = { idx: nidx, slot }
+  } catch {
+    /* 预挂失败不致命：段尾会退回 playAt() 现场合成 */
+  }
+}
+
+/** 锁屏 / 蓝牙 / CarPlay 的控制入口。不做这一步，锁屏后连暂停键都没有 */
+function updateMediaSession() {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return
+  const book = store.book || {}
+  const ch = currentChapter.value
+  try {
+    // 部分浏览器拒绝 dataURL 作为 artwork，且大图会被丢弃，这里做个尺寸闸门
+    const artwork =
+      book.cover && book.cover.length < 96 * 1024
+        ? [{ src: book.cover, sizes: '512x512', type: 'image/jpeg' }]
+        : []
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: ch?.title || book.title || '听书怪',
+      artist: book.author || book.title || '',
+      album: book.title || '',
+      artwork,
+    })
+  } catch {
+    /* ignore */
+  }
+
+  if (!mediaBound) {
+    mediaBound = true
+    const bind = (name, fn) => {
+      try {
+        navigator.mediaSession.setActionHandler(name, fn)
+      } catch {
+        /* 该动作不支持 */
+      }
+    }
+    bind('play', () => {
+      if (!player.playing) playAt(player.cursor)
+    })
+    bind('pause', () => pause())
+    bind('previoustrack', () => prev())
+    bind('nexttrack', () => next())
+    bind('seekbackward', () => playAt(player.cursor - 1))
+    bind('seekforward', () => playAt(player.cursor + 1))
+  }
+  try {
+    navigator.mediaSession.playbackState = player.playing ? 'playing' : 'paused'
+  } catch {
+    /* ignore */
   }
 }
 
@@ -152,9 +287,14 @@ export async function playAt(index, { autoplay = true } = {}) {
   player.cursor = idx
   player.error = ''
   player.errorKind = ''
+  armed = { idx: -1, slot: -1 }
+  // 跳段时把排队的预取清掉，否则它们会继续占着并发槽位
+  cancelPending('跳段')
+
   if (!autoplay) {
     player.playing = false
     saveProgress()
+    updateMediaSession()
     return
   }
   player.playing = true
@@ -180,7 +320,6 @@ export async function playAt(index, { autoplay = true } = {}) {
   player.buffering = false
 
   const next = 1 - activeIdx
-  const audio = el(next)
   // 先停掉另一只在放的，避免跳句时两段叠音
   const prevEl = els[activeIdx]
   if (prevEl) {
@@ -192,15 +331,20 @@ export async function playAt(index, { autoplay = true } = {}) {
       /* ignore */
     }
   }
-  releaseUrl()
-  currentUrl = res.url
-  audio.src = res.url
-  audio.playbackRate = res.baked ? 1 : player.rate
+
+  const audio = assignSrc(next, res.url, res.baked)
   audio.onended = () => {
     if (myToken === token) handleEnded()
   }
   audio.onerror = () => {
     if (myToken !== token) return
+    // 索引说有、实际取不到（浏览器存储压力下会静默清 Cache Storage）
+    // → 作废这一条再重试一次，否则会无限 404
+    if (res.cached && res.key) {
+      invalidateAudio(res.key)
+      playAt(idx).catch(() => {})
+      return
+    }
     player.buffering = false
     player.playing = false
     player.error = '音频加载失败，请检查网络或代理'
@@ -209,32 +353,71 @@ export async function playAt(index, { autoplay = true } = {}) {
   activeIdx = next
 
   try {
-    await audio.play()
+    await playGuarded(audio)
   } catch {
     if (myToken === token) {
       player.buffering = false
       player.playing = false
       player.error = audio.error
         ? '音频加载失败，请检查网络或代理设置'
-        : '浏览器暂时阻止了自动播放，点一下播放键就开始'
+        : '播放卡住了，点一下播放键重试'
       player.errorKind = audio.error ? 'media' : 'autoplay'
     }
     return
   }
 
   if (myToken !== token) return
+  armNext(idx)
   prefetchAhead(idx)
   scheduleCacheInfo()
   saveProgress()
+  updateMediaSession()
 }
 
 function handleEnded() {
-  if (player.cursor >= player.playlist.length - 1) {
+  const nidx = player.cursor + 1
+  if (nidx >= player.playlist.length) {
     player.playing = false
     stopAudio()
+    updateMediaSession()
     return
   }
-  playAt(player.cursor + 1)
+
+  // 下一段已经预挂好了：同步换源，零 await 直出。
+  // 这里不经过 synthesize / 缓存读取，所以锁屏、切后台、JS 被节流都不影响衔接。
+  if (armed.idx === nidx && armed.slot === 1 - activeIdx) {
+    const myToken = token
+    const slot = armed.slot
+    const a = els[slot]
+    activeIdx = slot
+    player.cursor = nidx
+    player.playing = true
+    player.buffering = false
+    player.error = ''
+    player.errorKind = ''
+    armed = { idx: -1, slot: -1 }
+    a.onended = () => {
+      if (myToken === token) handleEnded()
+    }
+    a.onerror = () => {
+      if (myToken === token) playAt(nidx)
+    }
+    playGuarded(a)
+      .then(() => {
+        if (myToken !== token) return
+        armNext(nidx)
+        prefetchAhead(nidx)
+        scheduleCacheInfo()
+        saveProgress()
+      })
+      .catch(() => {
+        // 预挂的元素放不出来 → 退回完整路径重新取一遍
+        if (myToken === token) playAt(nidx)
+      })
+    return
+  }
+
+  playAt(nidx)
 }
 
 export function toggle() {
@@ -246,7 +429,9 @@ export function pause() {
   token++
   player.playing = false
   player.buffering = false
+  cancelPending('暂停')
   for (const a of els) if (a) a.pause()
+  updateMediaSession()
 }
 
 export function next() {
@@ -289,10 +474,19 @@ export function stop() {
 /* ---------------- 预缓存 ---------------- */
 export function prefetchAhead(from) {
   const n = clamp(Number(store.settings.lookahead) || 0, 0, 20)
-  for (let d = 1; d <= n; d++) {
+  // 第 1 段由 armNext() 负责（它要预挂到播放器上），这里从第 2 段开始。
+  // 一次全发会把并发槽位占满，改成错峰，保证当前段的请求随时能挤进来。
+  for (let d = 2; d <= n; d++) {
     const item = player.playlist[from + d]
     if (!item) break
-    prefetch(item.text, d)
+    const myToken = token
+    setTimeout(
+      () => {
+        if (myToken !== token || !player.playing) return
+        prefetch(item.text, d)
+      },
+      (d - 2) * 700
+    )
   }
 }
 

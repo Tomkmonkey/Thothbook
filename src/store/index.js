@@ -11,9 +11,11 @@ import {
   deleteBookBody,
   kvGet,
   kvSet,
+  purgeLegacyAudio,
 } from '../lib/db'
 import { parseEpub } from '../lib/epub'
 import { detectLang } from '../lib/segment'
+import { storageMode } from '../lib/audiocache'
 
 export const DEFAULT_SETTINGS = {
   engine: 'free', // free | cloud
@@ -67,6 +69,9 @@ export async function initStore() {
   }
   await refreshShelf()
   store.ready = true
+  // 只有真正用上 Cache Storage 时才清旧 IndexedDB 音频；
+  // http://IP 部署走的是 IDB 降级后端，那些记录还要继续用
+  if (storageMode() === 'cache') purgeLegacyAudio().catch(() => {})
 }
 
 export async function refreshShelf() {

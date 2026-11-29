@@ -11,7 +11,7 @@
 - **Docker 一键部署**：页面与 TTS 服务端代理在同一个镜像里，浏览器全程只访问同源地址，国内也能听
 - **纯白高斯模糊主题**：白色底 + 极淡色雾 + `backdrop-filter` 玻璃层，无暗色面板
 - **断点续听**：句子级进度存 IndexedDB，关掉网页再回来直接继续
-- **本地缓存管理**：音频按句子缓存，LRU 淘汰，可设上限（默认 150 MB）
+- **本地缓存管理**：音频按句子存进 Cache Storage，由 Service Worker 以稳定 URL 供给，`<audio>` 直接命中、原生管线负责缓冲与 Range；LRU 淘汰，可设上限（默认 150 MB）
 - 键盘：`空格` 播放/暂停，`←` `→` 上一句/下一句，`Esc` 关面板
 
 ## 快速开始
@@ -101,12 +101,15 @@ src/
   lib/
     epub.js      EPUB 解包、OPF/spine 解析、段落抽取、封面与目录
     segment.js   断句、切片、语言识别
-    tts.js       双引擎合成、并发调度、IndexedDB 缓存、LRU
-    player.js    双 Audio 轮换播放、预取、跳句、进度
+    tts.js       双引擎合成、并发调度、缓存读写、LRU
+    audiocache.js Cache Storage 音频缓存、LRU 索引、SW 接管检测
+    player.js    双 Audio 预挂载播放、MediaSession、跳句、进度
     db.js        IndexedDB 封装（library / books / audio / kv）
   store/index.js 书架、设置、导入流程
   components/    书架、阅读器、播放条、目录、设置、Toast、图标
   styles/base.css 设计令牌与玻璃基类
+public/
+  sw.js         Service Worker：把 /__tts/<key> 映射到 Cache Storage，支持 Range
 server/
   index.mjs     生产服务器：静态托管 + 免费/Cloud TTS 服务端转发
   proxy.mjs     独立免费接口代理（npm run proxy）

@@ -7,15 +7,16 @@
  * 内部负责：拼 URL、限流调度、IndexedDB 缓存、LRU 淘汰、失败降级
  */
 import {
-  getAudio,
-  hitAudio,
-  putAudio,
-  evictAudio,
-  countAudio,
-  countExisting,
-  deleteAudioKeys,
-  clearAudio,
-} from './db'
+  hasAudio,
+  touchAudio,
+  countKeys,
+  putBlob,
+  invalidate,
+  evict,
+  playbackUrl,
+  stats as audioStats,
+  clearAll as clearAudioCache,
+} from './audiocache'
 
 const DEV_PROXY = '/tts-proxy'
 const FREE_ENDPOINT = 'https://translate.googleapis.com/translate_tts'
@@ -89,12 +90,32 @@ const queue = []
 let running = 0
 const inflight = new Map()
 
+// 任何一条任务都不许无限占着槽位：超时视为失败，让 pump 继续往下走。
+// 手机切后台后定时器会被节流、fetch 可能既不 resolve 也不 reject，没有这道闸门
+// 队列会永久停摆。
+const TASK_TIMEOUT = 25000
+
+function withDeadline(promise, ms) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('语音合成超时（看门狗）')), ms)
+  })
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer))
+}
+
 function pump() {
-  while (running < MAX_CONCURRENT && queue.length) {
+  while (queue.length) {
+    // 正在播的这一段允许挤进一个额外槽位，否则预取会把 3 个位置全占满，
+    // 换段时用户听到的是静音空转。
+    const urgent = queue[0].priority < 10
+    const cap = urgent ? MAX_CONCURRENT + 1 : MAX_CONCURRENT
+    if (running >= cap) break
     const task = queue.shift()
     running++
-    Promise.resolve()
-      .then(task.fn)
+    const body = Promise.resolve().then(task.fn)
+    // 看门狗先到时会话已结束，这里顺手吞掉迟到的 rejection，避免 unhandled
+    body.catch(() => {})
+    withDeadline(body, TASK_TIMEOUT)
       .then(task.resolve, task.reject)
       .finally(() => {
         running--
@@ -109,6 +130,18 @@ function schedule(priority, fn) {
     queue.sort((a, b) => a.priority - b.priority)
     pump()
   })
+}
+
+/** 跳段 / 暂停时清掉排队中的任务，避免它们继续占着槽位 */
+export function cancelPending(reason = '已取消') {
+  while (queue.length) {
+    const task = queue.shift()
+    try {
+      task.reject(new Error(reason))
+    } catch {
+      /* 忽略 */
+    }
+  }
 }
 
 /* ---------------- 地址 ---------------- */
@@ -237,6 +270,28 @@ async function fetchCloud(text, signal) {
   return b64ToBlob(data.audioContent)
 }
 
+/* ---------------- 淘汰 ---------------- */
+// 原来是「每合成一条就 getAll() 全表扫一遍」。现在索引常驻内存，
+// 淘汰本身是 O(条数) 的纯算术，所以只需要防抖，不需要省。
+let evictTimer = null
+let evictBusy = false
+
+function evictSoon(limitBytes) {
+  if (evictTimer || evictBusy) return
+  evictTimer = setTimeout(async () => {
+    evictTimer = null
+    if (evictBusy) return
+    evictBusy = true
+    try {
+      await evict(limitBytes)
+    } catch {
+      /* 忽略 */
+    } finally {
+      evictBusy = false
+    }
+  }, 12000)
+}
+
 /**
  * 取一段文本的音频
  * @returns {{url:string, key:string, cached:boolean, direct:boolean, baked:boolean}}
@@ -244,10 +299,16 @@ async function fetchCloud(text, signal) {
 export async function synthesize(text, { priority = 5 } = {}) {
   const s = S()
   const key = cacheKey(text)
+  const baked = s.engine === 'cloud'
 
-  const cached = await hitAudio(key).catch(() => null)
-  if (cached?.blob) {
-    return { url: URL.createObjectURL(cached.blob), key, cached: true, direct: false, baked: s.engine === 'cloud' }
+  if (await hasAudio(key)) {
+    const url = await playbackUrl(key)
+    if (url) {
+      touchAudio(key).catch(() => {})
+      return { url, key, cached: true, direct: false, baked }
+    }
+    // 索引说有、实际取不到（浏览器清过存储 / 后端变了）→ 作废后重新合成
+    invalidate(key).catch(() => {})
   }
 
   let shared = inflight.get(key)
@@ -279,9 +340,12 @@ export async function synthesize(text, { priority = 5 } = {}) {
 
   const res = await shared
   if (res.blob) {
-    putAudio({ key, blob: res.blob, size: res.blob.size, usedAt: Date.now(), createdAt: Date.now() }).catch(() => {})
-    evictAudio((Number(s.cacheLimitMB) || 150) * 1024 * 1024).catch(() => {})
-    return { url: URL.createObjectURL(res.blob), key, cached: false, direct: false, baked: res.baked }
+    // 必须先落盘再取地址：否则 <audio> 可能在 cache.put 完成前就去请求 /__tts/
+    await putBlob(key, res.blob).catch(() => {})
+    evictSoon((Number(s.cacheLimitMB) || 150) * 1024 * 1024)
+    const url = await playbackUrl(key, res.blob)
+    if (!url) throw new Error('音频已生成但无法读取，请重试')
+    return { url, key, cached: false, direct: false, baked: res.baked }
   }
   return { url: '', key, cached: false, direct: false, baked: false }
 }
@@ -292,14 +356,19 @@ export async function prefetch(text, distance = 1) {
     const s = S()
     if (s.engine !== 'cloud' && !proxyEndpoint()) return false
     const key = cacheKey(text)
-    const cached = await getAudio(key).catch(() => null)
-    if (cached) return true
+    if (await hasAudio(key)) return true
     const res = await synthesize(text, { priority: 20 + distance })
+    // 预取用不到播放地址：稳定 URL 没什么要释放的，blob 降级时才需要
     if (res.url?.startsWith('blob:')) URL.revokeObjectURL(res.url)
-    return true
+    return !!res.key
   } catch {
     return false
   }
+}
+
+/** 索引说命中、实际播放 404（浏览器清过存储）时自愈，避免无限重试 */
+export function invalidateAudio(key) {
+  return invalidate(key).catch(() => {})
 }
 
 /** 批量预热（用于「预缓存本章」） */
@@ -314,12 +383,14 @@ export async function warm(texts, onEach) {
 }
 
 export async function countCached(keys) {
-  return countExisting(keys)
+  return countKeys(keys)
 }
 
-export const cacheStats = countAudio
-export const clearCache = async () => {
-  await deleteAudioKeys([])
-  await clearAudio()
+export const cacheStats = audioStats
+
+export async function clearCache() {
+  cancelPending('已清空缓存')
+  await clearAudioCache()
 }
-export { evictAudio }
+
+export { evict as evictAudio }
