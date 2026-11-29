@@ -37,8 +37,9 @@ npm run preview      # 预览版只有 Vite 的 /tts-proxy
 
 ```bash
 docker compose up -d --build
-# 打开 http://服务器IP:8201
 ```
+
+打开 http://服务器IP:8201  即可
 
 服务器本身能直连 Google 时无需改配置。若服务器在国内、出不了网，给容器配置一个可访问 Google 的出网代理，编辑 `docker-compose.yml`：
 
@@ -47,12 +48,6 @@ environment:
   HTTPS_PROXY: http://user:pass@proxy.example.com:7890
 ```
 
-不用 Compose 也可以：
-
-```bash
-docker build -t tingshu-guai .
-docker run -d -p 8201:3000 --name tingshu-guai tingshu-guai
-```
 
 可用环境变量：
 
